@@ -1,6 +1,6 @@
 # DriveOffloader
 
-Native macOS 14+ (SwiftUI + AppKit) utility to analyze cold apps and folders, offload them to Google Drive via FileProvider cloud-only eviction and safe Offline Stubs, and inspect/clean system & developer caches.
+Native macOS 14+ (Universal Binary: Apple Silicon `arm64` + Intel `x86_64`, SwiftUI + AppKit) utility to analyze cold apps and folders, offload them to Google Drive via FileProvider cloud-only eviction and safe Offline Stubs, analyze disk usage, find large/duplicate files, and clean system & developer caches.
 
 ## Features
 
