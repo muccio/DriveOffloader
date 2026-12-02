@@ -102,6 +102,7 @@ private struct UsageRootSpec: Sendable {
     let url: URL
     let category: DiskUsageCategory
     let excludedCanonicalPaths: Set<String>
+    let enumerateChildren: Bool
 }
 
 actor DiskUsageEngine {
@@ -126,13 +127,12 @@ actor DiskUsageEngine {
                   !StorageUtilities.isSymlinkOrAlias(spec.url)
             else { continue }
 
-            // Single directory outside Home top-level child enumeration (e.g. direct remaining home item)
-            if spec.category == .otherHome && spec.url.deletingLastPathComponent().resolvingSymlinksInPath().path == fm.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path {
+            if !spec.enumerateChildren {
                 childTargets.append(
                     ChildTarget(
                         url: spec.url,
-                        category: .otherHome,
-                        parentLabel: "~/",
+                        category: spec.category,
+                        parentLabel: Self.friendlyPath(spec.url.deletingLastPathComponent().path),
                         excluded: spec.excludedCanonicalPaths
                     )
                 )
@@ -163,6 +163,18 @@ actor DiskUsageEngine {
             }
         }
 
+        // Prioritize heaviest areas first so all workers stay saturated instead of waiting on large folders at 99%
+        let heavyNames: Set<String> = [
+            "com.google.drivefs.fpext", "DriveFS", "Application Support", "Containers",
+            "Developer", "Caches", "Documents", ".cache", ".gradle", ".npm"
+        ]
+        childTargets.sort { lhs, rhs in
+            let lHeavy = heavyNames.contains(lhs.url.lastPathComponent) || lhs.category == .cloudLocal || lhs.category == .libraryData
+            let rHeavy = heavyNames.contains(rhs.url.lastPathComponent) || rhs.category == .cloudLocal || rhs.category == .libraryData
+            if lHeavy != rHeavy { return lHeavy }
+            return false
+        }
+
         let totalCount = max(1, childTargets.count)
         onProgress(
             OperationProgress(
@@ -171,7 +183,7 @@ actor DiskUsageEngine {
                 totalItems: totalCount,
                 processedBytes: 0,
                 totalBytes: 1,
-                currentSubpath: ""
+                currentSubpath: childTargets.first?.url.lastPathComponent ?? ""
             )
         )
 
@@ -188,26 +200,31 @@ actor DiskUsageEngine {
         var runningTotalBytes: Int64 = 0
         let maxWorkers = 6
         var nextIdx = 0
+        var inFlightNames: [Int: String] = [:]
 
-        try await withThrowingTaskGroup(of: DiskUsageEntry?.self) { group in
+        try await withThrowingTaskGroup(of: (Int, DiskUsageEntry?).self) { group in
             let initial = min(maxWorkers, childTargets.count)
             for _ in 0..<initial {
-                let target = childTargets[nextIdx]
+                let targetIdx = nextIdx
+                let target = childTargets[targetIdx]
                 nextIdx += 1
+                inFlightNames[targetIdx] = target.url.lastPathComponent
                 group.addTask {
                     try Task.checkCancellation()
-                    return Self.measureEntry(
+                    let entry = Self.measureEntry(
                         url: target.url,
                         category: target.category,
                         subtitle: target.parentLabel,
                         excluded: target.excluded,
                         protected: protected
                     )
+                    return (targetIdx, entry)
                 }
             }
 
-            while let entry = try await group.next() {
+            while let (finishedIdx, entry) = try await group.next() {
                 try Task.checkCancellation()
+                inFlightNames.removeValue(forKey: finishedIdx)
                 processed += 1
 
                 if let entry, entry.allocatedBytes > 0 {
@@ -217,32 +234,37 @@ actor DiskUsageEngine {
                     categoryFiles[entry.category, default: 0] += entry.fileCount
                 }
 
-                if processed == childTargets.count || processed % 6 == 0 {
-                    onProgress(
-                        OperationProgress(
-                            phase: "Measuring disk occupancy (\(processed)/\(childTargets.count))…",
-                            processedItems: processed,
-                            totalItems: totalCount,
-                            processedBytes: runningTotalBytes,
-                            totalBytes: max(1, runningTotalBytes),
-                            currentSubpath: entry?.name ?? ""
-                        )
-                    )
-                }
-
                 if nextIdx < childTargets.count {
-                    let target = childTargets[nextIdx]
+                    let targetIdx = nextIdx
+                    let target = childTargets[targetIdx]
                     nextIdx += 1
+                    inFlightNames[targetIdx] = target.url.lastPathComponent
                     group.addTask {
                         try Task.checkCancellation()
-                        return Self.measureEntry(
+                        let measured = Self.measureEntry(
                             url: target.url,
                             category: target.category,
                             subtitle: target.parentLabel,
                             excluded: target.excluded,
                             protected: protected
                         )
+                        return (targetIdx, measured)
                     }
+                }
+
+                if processed == childTargets.count || processed % 6 == 0 || inFlightNames.count < maxWorkers {
+                    let activeLabel = inFlightNames.values.first ?? entry?.name ?? ""
+                    let measuredText = ByteFormatting.compactMBGB(from: runningTotalBytes)
+                    onProgress(
+                        OperationProgress(
+                            phase: "Measuring disk occupancy (\(processed)/\(childTargets.count)) · \(measuredText)",
+                            processedItems: processed,
+                            totalItems: totalCount,
+                            processedBytes: runningTotalBytes,
+                            totalBytes: max(1, runningTotalBytes),
+                            currentSubpath: activeLabel
+                        )
+                    )
                 }
             }
         }
@@ -371,48 +393,55 @@ actor DiskUsageEngine {
             return url
         }
 
-        let cloudPaths: [URL] = [
+        // Virtual FileProvider/FUSE mounts must NEVER be traversed recursively because IPC calls to fileproviderd/MTP can stall indefinitely.
+        let virtualCloudMounts: [URL] = [
             claim(library.appendingPathComponent("CloudStorage", isDirectory: true)),
-            claim(library.appendingPathComponent("Mobile Documents", isDirectory: true)),
-            claim(library.appendingPathComponent("Application Support/Google/DriveFS", isDirectory: true))
+            claim(library.appendingPathComponent("Mobile Documents", isDirectory: true))
         ]
 
-        let devPaths: [URL] = [
-            claim(library.appendingPathComponent("Developer", isDirectory: true)),
-            claim(home.appendingPathComponent("Developer", isDirectory: true)),
-            claim(home.appendingPathComponent(".gradle", isDirectory: true)),
-            claim(home.appendingPathComponent(".npm", isDirectory: true)),
-            claim(home.appendingPathComponent(".cache", isDirectory: true)),
-            claim(home.appendingPathComponent(".cargo", isDirectory: true)),
-            claim(home.appendingPathComponent(".rustup", isDirectory: true)),
-            claim(home.appendingPathComponent(".pub-cache", isDirectory: true)),
-            claim(home.appendingPathComponent(".android", isDirectory: true)),
-            claim(home.appendingPathComponent("Android", isDirectory: true)),
-            claim(home.appendingPathComponent("UnrealEngine", isDirectory: true))
+        // Local physical on-disk cloud caches/staging directories (measured with FTS_XDEV so no VFS crossing occurs)
+        let localCloudCaches: [URL] = [
+            claim(library.appendingPathComponent("Application Support/Google/DriveFS", isDirectory: true)),
+            claim(library.appendingPathComponent("Containers/com.google.drivefs.fpext", isDirectory: true))
+        ]
+
+        let devPaths: [(url: URL, enumerateChildren: Bool)] = [
+            (claim(library.appendingPathComponent("Developer", isDirectory: true)), true),
+            (claim(home.appendingPathComponent("Developer", isDirectory: true)), true),
+            (claim(home.appendingPathComponent(".gradle", isDirectory: true)), false),
+            (claim(home.appendingPathComponent(".npm", isDirectory: true)), false),
+            (claim(home.appendingPathComponent(".cache", isDirectory: true)), true),
+            (claim(home.appendingPathComponent(".cargo", isDirectory: true)), false),
+            (claim(home.appendingPathComponent(".rustup", isDirectory: true)), false),
+            (claim(home.appendingPathComponent(".pub-cache", isDirectory: true)), false),
+            (claim(home.appendingPathComponent(".android", isDirectory: true)), false),
+            (claim(home.appendingPathComponent("Android", isDirectory: true)), true),
+            (claim(home.appendingPathComponent("UnrealEngine", isDirectory: true)), true)
         ]
 
         var libraryExcluded = Set<String>()
-        libraryExcluded.formUnion(cloudPaths.map { $0.resolvingSymlinksInPath().path })
+        libraryExcluded.formUnion(virtualCloudMounts.map { $0.resolvingSymlinksInPath().path })
+        libraryExcluded.formUnion(localCloudCaches.map { $0.resolvingSymlinksInPath().path })
         libraryExcluded.insert(library.appendingPathComponent("Developer", isDirectory: true).resolvingSymlinksInPath().path)
 
         var specs: [UsageRootSpec] = [
-            UsageRootSpec(url: claim(URL(fileURLWithPath: "/Applications", isDirectory: true)), category: .applications, excludedCanonicalPaths: []),
-            UsageRootSpec(url: claim(home.appendingPathComponent("Applications", isDirectory: true)), category: .applications, excludedCanonicalPaths: []),
-            UsageRootSpec(url: claim(home.appendingPathComponent("Documents", isDirectory: true)), category: .documents, excludedCanonicalPaths: []),
-            UsageRootSpec(url: claim(home.appendingPathComponent("Downloads", isDirectory: true)), category: .downloads, excludedCanonicalPaths: []),
-            UsageRootSpec(url: claim(home.appendingPathComponent("Desktop", isDirectory: true)), category: .desktop, excludedCanonicalPaths: []),
-            UsageRootSpec(url: claim(home.appendingPathComponent("Movies", isDirectory: true)), category: .movies, excludedCanonicalPaths: []),
-            UsageRootSpec(url: claim(home.appendingPathComponent("Music", isDirectory: true)), category: .music, excludedCanonicalPaths: []),
-            UsageRootSpec(url: claim(home.appendingPathComponent("Pictures", isDirectory: true)), category: .pictures, excludedCanonicalPaths: []),
-            UsageRootSpec(url: claim(library), category: .libraryData, excludedCanonicalPaths: libraryExcluded),
-            UsageRootSpec(url: claim(home.appendingPathComponent(".Trash", isDirectory: true)), category: .trash, excludedCanonicalPaths: [])
+            UsageRootSpec(url: claim(URL(fileURLWithPath: "/Applications", isDirectory: true)), category: .applications, excludedCanonicalPaths: [], enumerateChildren: true),
+            UsageRootSpec(url: claim(home.appendingPathComponent("Applications", isDirectory: true)), category: .applications, excludedCanonicalPaths: [], enumerateChildren: true),
+            UsageRootSpec(url: claim(home.appendingPathComponent("Documents", isDirectory: true)), category: .documents, excludedCanonicalPaths: [], enumerateChildren: true),
+            UsageRootSpec(url: claim(home.appendingPathComponent("Downloads", isDirectory: true)), category: .downloads, excludedCanonicalPaths: [], enumerateChildren: true),
+            UsageRootSpec(url: claim(home.appendingPathComponent("Desktop", isDirectory: true)), category: .desktop, excludedCanonicalPaths: [], enumerateChildren: true),
+            UsageRootSpec(url: claim(home.appendingPathComponent("Movies", isDirectory: true)), category: .movies, excludedCanonicalPaths: [], enumerateChildren: true),
+            UsageRootSpec(url: claim(home.appendingPathComponent("Music", isDirectory: true)), category: .music, excludedCanonicalPaths: [], enumerateChildren: true),
+            UsageRootSpec(url: claim(home.appendingPathComponent("Pictures", isDirectory: true)), category: .pictures, excludedCanonicalPaths: [], enumerateChildren: true),
+            UsageRootSpec(url: claim(library), category: .libraryData, excludedCanonicalPaths: libraryExcluded, enumerateChildren: true),
+            UsageRootSpec(url: claim(home.appendingPathComponent(".Trash", isDirectory: true)), category: .trash, excludedCanonicalPaths: [], enumerateChildren: true)
         ]
 
-        for dev in devPaths where fm.fileExists(atPath: dev.path) {
-            specs.append(UsageRootSpec(url: dev, category: .developer, excludedCanonicalPaths: []))
+        for dev in devPaths where fm.fileExists(atPath: dev.url.path) {
+            specs.append(UsageRootSpec(url: dev.url, category: .developer, excludedCanonicalPaths: [], enumerateChildren: dev.enumerateChildren))
         }
-        for cloud in cloudPaths where fm.fileExists(atPath: cloud.path) {
-            specs.append(UsageRootSpec(url: cloud, category: .cloudLocal, excludedCanonicalPaths: []))
+        for cloud in localCloudCaches where fm.fileExists(atPath: cloud.path) {
+            specs.append(UsageRootSpec(url: cloud, category: .cloudLocal, excludedCanonicalPaths: [], enumerateChildren: false))
         }
 
         // Remaining top-level folders in Home so hidden disk hogs (e.g. Parallels, Spitfire, Kontakt caches, VMs) show up automatically
@@ -424,14 +453,14 @@ actor DiskUsageEngine {
                 if name == ".DS_Store" || name == ".localized" || name == ".CFUserTextEncoding" { continue }
                 if StorageUtilities.isSymlinkOrAlias(child) { continue }
                 claimedCanonicalPaths.insert(resolved)
-                specs.append(UsageRootSpec(url: child, category: .otherHome, excludedCanonicalPaths: []))
+                specs.append(UsageRootSpec(url: child, category: .otherHome, excludedCanonicalPaths: [], enumerateChildren: false))
             }
         }
 
         for custom in customRoots {
             let resolved = custom.resolvingSymlinksInPath().path
             if !claimedCanonicalPaths.contains(resolved) {
-                specs.append(UsageRootSpec(url: custom, category: .custom, excludedCanonicalPaths: []))
+                specs.append(UsageRootSpec(url: custom, category: .custom, excludedCanonicalPaths: [], enumerateChildren: true))
             }
         }
 

@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import UniformTypeIdentifiers
 
@@ -101,90 +102,90 @@ enum StorageUtilities {
         return values.isSymbolicLink == true || values.isAliasFile == true
     }
 
-    /// Measures APFS physical allocation size recursively without following symlinks, aliases, or hydrating cloud placeholders.
+    /// Measures APFS physical allocation size recursively using POSIX `fts_open` (`FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV`),
+    /// skipping symlinks, virtual/foreign mounts (FileProvider/FUSE/MTP), dataless cloud placeholders, and excluded paths.
     static func measureAllocatedSize(
         at url: URL,
         excludingCanonicalPaths: Set<String> = []
     ) -> MeasuredDirectoryStats {
-        let fm = FileManager.default
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else {
+        let sfDatalessFlag: UInt32 = 0x40000000
+
+        var rootStat = Darwin.stat()
+        guard Darwin.lstat(url.path, &rootStat) == 0 else {
             return MeasuredDirectoryStats(allocatedBytes: 0, logicalBytes: 0, fileCount: 0, latestModified: nil)
         }
 
-        let keys: [URLResourceKey] = [
-            .totalFileAllocatedSizeKey,
-            .fileSizeKey,
-            .isRegularFileKey,
-            .isDirectoryKey,
-            .isPackageKey,
-            .isSymbolicLinkKey,
-            .isAliasFileKey,
-            .contentModificationDateKey
-        ]
-
-        guard let rootValues = try? url.resourceValues(forKeys: Set(keys)) else {
+        let fileType = rootStat.st_mode & S_IFMT
+        if fileType == S_IFLNK {
             return MeasuredDirectoryStats(allocatedBytes: 0, logicalBytes: 0, fileCount: 0, latestModified: nil)
         }
 
-        if rootValues.isSymbolicLink == true || rootValues.isAliasFile == true {
-            return MeasuredDirectoryStats(allocatedBytes: 0, logicalBytes: 0, fileCount: 0, latestModified: nil)
-        }
-
-        if !isDir.boolValue {
-            let alloc = Int64(rootValues.totalFileAllocatedSize ?? 0)
-            let logical = Int64(rootValues.fileSize ?? 0)
+        if fileType == S_IFREG {
+            let isDataless = (rootStat.st_flags & sfDatalessFlag) != 0
+            let alloc = isDataless ? Int64(0) : Int64(rootStat.st_blocks) * 512
+            let logical = Int64(rootStat.st_size)
+            let mod = Date(timeIntervalSince1970: TimeInterval(rootStat.st_mtimespec.tv_sec))
             return MeasuredDirectoryStats(
                 allocatedBytes: alloc,
                 logicalBytes: logical,
                 fileCount: 1,
-                latestModified: rootValues.contentModificationDate
+                latestModified: mod
             )
         }
+
+        guard fileType == S_IFDIR, let rootPtr = strdup(url.path) else {
+            return MeasuredDirectoryStats(allocatedBytes: 0, logicalBytes: 0, fileCount: 0, latestModified: nil)
+        }
+        defer { free(rootPtr) }
+
+        var argv: [UnsafeMutablePointer<CChar>?] = [rootPtr, nil]
+        guard let fts = fts_open(&argv, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else {
+            return MeasuredDirectoryStats(allocatedBytes: 0, logicalBytes: 0, fileCount: 0, latestModified: nil)
+        }
+        defer { fts_close(fts) }
 
         var totalAlloc: Int64 = 0
         var totalLogical: Int64 = 0
         var fileCount = 0
-        var latestModified: Date? = rootValues.contentModificationDate
+        var latestModSec = rootStat.st_mtimespec.tv_sec
+        let hasExclusions = !excludingCanonicalPaths.isEmpty
+        var visited = 0
 
-        guard let enumerator = fm.enumerator(
-            at: url,
-            includingPropertiesForKeys: keys,
-            options: [],
-            errorHandler: { _, _ in true }
-        ) else {
-            return MeasuredDirectoryStats(allocatedBytes: 0, logicalBytes: 0, fileCount: 0, latestModified: nil)
-        }
-
-        while let next = enumerator.nextObject() as? URL {
-            if !excludingCanonicalPaths.isEmpty {
-                let resolved = next.resolvingSymlinksInPath().path
-                if excludingCanonicalPaths.contains(resolved) {
-                    enumerator.skipDescendants()
-                    continue
-                }
+        while let entPtr = fts_read(fts) {
+            visited += 1
+            if (visited & 2047) == 0 && Task.isCancelled {
+                break
             }
 
-            guard let values = try? next.resourceValues(forKeys: Set(keys)) else { continue }
-            if values.isSymbolicLink == true || values.isAliasFile == true {
-                enumerator.skipDescendants()
-                continue
-            }
-
-            if values.isRegularFile == true {
-                fileCount += 1
-                totalAlloc += Int64(values.totalFileAllocatedSize ?? 0)
-                totalLogical += Int64(values.fileSize ?? 0)
-                if let mod = values.contentModificationDate {
-                    if let current = latestModified {
-                        if mod > current { latestModified = mod }
-                    } else {
-                        latestModified = mod
+            let info = Int32(entPtr.pointee.fts_info)
+            switch info {
+            case FTS_D, FTS_DC:
+                if hasExclusions && entPtr.pointee.fts_level > 0, let pathPtr = entPtr.pointee.fts_path {
+                    let currentPath = String(cString: pathPtr)
+                    if excludingCanonicalPaths.contains(currentPath) {
+                        fts_set(fts, entPtr, FTS_SKIP)
                     }
                 }
+            case FTS_F:
+                if let stPtr = entPtr.pointee.fts_statp {
+                    let st = stPtr.pointee
+                    fileCount += 1
+                    if (st.st_flags & sfDatalessFlag) == 0 {
+                        totalAlloc += Int64(st.st_blocks) * 512
+                    }
+                    totalLogical += Int64(st.st_size)
+                    if st.st_mtimespec.tv_sec > latestModSec {
+                        latestModSec = st.st_mtimespec.tv_sec
+                    }
+                }
+            case FTS_SL, FTS_SLNONE:
+                fts_set(fts, entPtr, FTS_SKIP)
+            default:
+                break
             }
         }
 
+        let latestModified = latestModSec > 0 ? Date(timeIntervalSince1970: TimeInterval(latestModSec)) : nil
         return MeasuredDirectoryStats(
             allocatedBytes: totalAlloc,
             logicalBytes: totalLogical,
